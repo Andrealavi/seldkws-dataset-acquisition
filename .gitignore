@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+build/
+dist/
+.DS_Store
+
+# Recorded datasets and plans are data, not code.
+/dataset/
+/datasets/
+/recordings/

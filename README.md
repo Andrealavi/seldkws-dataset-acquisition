@@ -1,0 +1,116 @@
+# SELD data acquisition
+
+This repository provides the code for recording a multi-channel dataset for
+doing both sound event localization (SELD) and Keyword Spotting (KWS).
+
+As of now, the expected setup is made up of two speakers playing a keyword from
+the Google Speech Commands dataset and, optionally, an additional sound event
+from the DCASE 2016 Task 2 dataset. A microphone array (in this case the Auralis
+recorder) with 6 microphones will record them. There is also a servo motor,
+controlled by an Arduino Uno, that moves the array so that each keyword and
+interference sound is recorded from several directions.
+
+There are three commands:
+
+1. **`plan`** writes a recording plan. It fixes every setup, angle, sample and
+   label in advance, using a random seed
+2. **`record`** runs the plan on the hardware
+3. **`check`** verifies that each clip starts in the recording where its label says.
+
+The codebase has been primarily tested on MacOS using a Macbook Air M4 laptop.
+
+## Installation
+
+Python 3.11 or newer.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+On Linux, also install PortAudio (`apt install libportaudio2`).
+
+## Configuration
+
+All settings are in `config.json`.
+
+| Section | Contents |
+| --- | --- |
+| `datasets` | paths to the GSC and DCASE *test* splits (`<label>/<clip>.wav`), relative to the config file |
+| `recording` | sample rate (8000, 16000 or 32000 Hz) and length of one recording |
+| `experiment` | rooms, heights, distances, keyword directions, keyword classes, interference on/off |
+| `timing` | time at the start and end of each recording where no clip may play |
+| `selection` | the random seed |
+| `hardware` | Arduino serial port, recorder address, speaker devices, playback rate and latency |
+
+The `unknown` class uses every GSC word that is not a target word.
+The `silence` class plays no keyword, only the interference if enabled.
+
+## Recording a dataset
+
+To record a dataset the following procedure should be followed:
+
+1. Set up the hardware
+2. Create the plan
+3. Record the dataset
+
+### Set up the hardware
+
+The main steps for setting up the hardware are:
+- Flashing the firmware on the Arduino
+- Mounting the speaker array so that speaker A sits at servo motor 0 angle
+- Set the config.json file up with the correct information about the setup
+- Make sure to compute the latency of the Speakers used (for standard Bluetooth
+  speakers it should be around ~100-200 ms)
+
+### Plan 
+
+To generate the plan use the following command:
+
+```bash
+python -m recording_pipeline plan --config config.json --output dataset/recording_plan.json
+```
+
+### Record
+
+To start the recording use the following command:
+
+```bash
+python -m recording_pipeline record --config config.json --plan dataset/recording_plan.json --dataset-dir dataset
+```
+
+### Check dataset
+
+The dataset recordings onsets can also be checked using the following command:
+
+```bash
+python -m recording_pipeline check --dataset-dir dataset
+```
+
+## Stopping and resuming
+
+Press Ctrl-C once to stop after the current recording, twice to stop at once.
+
+Run the same `record` command to resume. A device error stops the session.
+
+## Output
+
+The output dataset folder will have the following structure.
+
+```
+dataset/
+  recording_plan.json      copy of the plan
+  recording_log.jsonl      log of sessions, takes and failures
+  recordings/R00001.WAV    multichannel recording
+  metadata/R00001.json     setup, directions and labelled events
+```
+
+## Geometry
+
+Directions are in degrees, counterclockwise around the array. The servo only
+turns 180°, so speaker A covers 0–180° and speaker B is always opposite.
+
+Make sure that the two speakers sit at the same height in opposite directions,
+otherwise the two sounds cannot be swapped to cover the whole 360° degree range.
+
