@@ -1,4 +1,4 @@
-# SELD data acquisition
+# SELD+KWS dataset acquisition
 
 This repository provides the code for recording a multi-channel dataset for
 doing both sound event localization (SELD) and Keyword Spotting (KWS).
