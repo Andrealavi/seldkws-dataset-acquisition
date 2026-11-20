@@ -1,4 +1,18 @@
-"""Run a recording plan."""
+"""Run a recording plan.
+
+If the --four-speakers option is set, an additional pair of speakers is used.
+Since having the two additional speakers C and D at the same direction as the
+original two with just different distance and/or height might cause some
+shadowing in the recordings, the two additional speakers are shifted by 90
+degrees from the positions of the other two speakers.
+
+More specifically the four speakers are placed around the recording platform
+with the following angles:
+    - A: 0 degree
+    - B: 180 degree
+    - C: 90 degree
+    - D: 270 degree
+"""
 
 import logging
 import os
@@ -17,6 +31,37 @@ log = logging.getLogger(__name__)
 # Extra time before STOP. The WAV starts a few ms after START (about 8 ms in
 # the pilot), so stopping on time would leave it short. It is trimmed later.
 STOP_PADDING_S = 0.010
+
+# The pair used by the first and the second block of a group.
+PAIRS = ("ab", "cd")
+
+# Where each pair stands when the operator places it (servo at 0).
+PAIR_POSITIONS = {
+    "ab": "speakers A (DOA 0 deg) and B (180 deg)",
+    "cd": "speakers C (DOA 90 deg) and D (270 deg)",
+}
+
+
+def servo_position(speaker_a_doa_deg: float, pair: str) -> tuple[float, dict]:
+    """Return (servo angle, plan speaker -> physical speaker) for one angle of a block.
+
+    The plan wants its speaker "a" at speaker_a_doa_deg (0-180) and "b" opposite.
+    """
+    if pair == "ab":
+        return speaker_a_doa_deg, {"a": "a", "b": "b"}
+
+    # C and D are turned by 90 deg. To keep the servo within [0, 180], C plays
+    # the plan's "a" for DOAs from 90 to 180, and D plays it for DOAs below 90.
+    if speaker_a_doa_deg >= 90:
+        return speaker_a_doa_deg - 90, {"a": "c", "b": "d"}
+
+    return speaker_a_doa_deg + 90, {"a": "d", "b": "c"}
+
+
+def same_place(block: dict, other: dict) -> bool:
+    """True if only the speakers move between the two blocks."""
+    return (block["setup"]["room"] == other["setup"]["room"]
+            and block["setup"]["microphone_height_m"] == other["setup"]["microphone_height_m"])
 
 
 def configure_rate(recorder, rate_hz: int) -> None:
@@ -69,6 +114,7 @@ class RecordingSession:
         self.rotation = rotation
         self.recorder = recorder
         self.speakers = speakers
+        self.four_speakers = len(speakers) == 4
 
         # Each sound is played before than the actual onset to take speakers'
         # latency into account.
@@ -84,6 +130,12 @@ class RecordingSession:
         self.stop_requested = False   # set by the Ctrl-C handler: stop after this recording
         self._current = None          # ID of the recording being handled, for the log
 
+        # The pair that plays each block.
+        self.groups = self.block_groups()
+        self.block_pairs = {block["block_id"]: pair
+                            for group in self.groups
+                            for block, pair in zip(group, PAIRS)}
+
     def run(self) -> bool:
         """Record all unfinished recordings. Return True if the whole plan is finished."""
         try:
@@ -97,13 +149,14 @@ class RecordingSession:
                 self.recover()
 
                 self.storage.log_event("session_start", plan_id=self.plan["plan_id"],
-                                       playback_latency_s=self.playback_latency_s)
+                                       playback_latency_s=self.playback_latency_s,
+                                       four_speakers=self.four_speakers)
 
-                for block in self.plan["blocks"]:
+                for group in self.groups:
                     if self.stop_requested:
                         break
 
-                    self.run_block(block)
+                    self.run_group(group)
 
         except BaseException as exc:   # also Ctrl-C, which is not an Exception
             kind = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failure"
@@ -127,27 +180,67 @@ class RecordingSession:
 
         return False
 
-    def run_block(self, block: dict) -> None:
-        """Notify that the physical setup has to be changed for the next block
-        and then start recorrding the block."""
-        block_recordings = [r for angle in block["angles"] for r in angle["recordings"]]
+    def block_groups(self) -> list[list[dict]]:
+        """Split the blocks into groups, each recorded after one placement prompt.
 
-        if all(self.storage.is_finished(recording) for recording in block_recordings):
+        With four speakers, two consecutive blocks form a group if they share
+        the room and the microphone height. Otherwise each block is a group.
+        """
+        blocks = self.plan["blocks"]
+
+        if not self.four_speakers:
+            return [[block] for block in blocks]
+
+        groups = []
+        i = 0
+        while i < len(blocks):
+            if i + 1 < len(blocks) and same_place(blocks[i], blocks[i + 1]):
+                groups.append([blocks[i], blocks[i + 1]])
+                i += 2
+            else:
+                groups.append([blocks[i]])
+                i += 1
+
+        return groups
+
+    def block_finished(self, block: dict) -> bool:
+        return all(self.storage.is_finished(recording)
+                   for angle in block["angles"] for recording in angle["recordings"])
+
+    def run_group(self, group: list[dict]) -> None:
+        """Ask the operator to place the speakers for a group, then record its blocks."""
+        todo = [block for block in group if not self.block_finished(block)]
+
+        if not todo:
             return
 
-        setup = block["setup"]
-        description = (f"{block['block_id']}: room {setup['room']}, "
-                       f"microphone height {setup['microphone_height_m']} m, "
-                       f"both speakers at {setup['speaker_distance_m']} m distance "
-                       f"and {setup['speaker_height_m']} m height")
+        # The room and microphone height are the same for every block of a group.
+        setup = todo[0]["setup"]
+        lines = [f"\nNext setup -> room {setup['room']}, "
+                 f"microphone height {setup['microphone_height_m']} m:"]
+
+        for block in todo:
+            pair = self.block_pairs[block["block_id"]]
+            lines.append(f"  {block['block_id']}: {PAIR_POSITIONS[pair]} at "
+                         f"{block['setup']['speaker_distance_m']} m distance and "
+                         f"{block['setup']['speaker_height_m']} m height")
 
         self.rotation.set_angle(0)
 
-        input(f"\nNext setup -> {description}.\n"
-              "Place speaker A at DOA 0 deg and speaker B opposite it (180 deg), "
-              "then press Enter... ")
+        input("\n".join(lines) + "\nPlace the speakers, then press Enter... ")
 
-        log.info("Recording %s", description)
+        for block in todo:
+            if self.stop_requested:
+                return
+
+            self.run_block(block)
+
+    def run_block(self, block: dict) -> None:
+        """Record the unfinished recordings of a block."""
+        pair = self.block_pairs[block["block_id"]]
+
+        log.info("Recording %s with speakers %s", block["block_id"], pair.upper())
+        self.storage.log_event("block_start", block_id=block["block_id"], speaker_pair=pair)
 
         for angle in block["angles"]:
             todo = [r for r in angle["recordings"] if not self.storage.is_finished(r)]
@@ -155,7 +248,8 @@ class RecordingSession:
             if not todo:
                 continue
 
-            self.rotation.set_angle(angle["speaker_a_doa_deg"])
+            servo_deg, _ = servo_position(angle["speaker_a_doa_deg"], pair)
+            self.rotation.set_angle(servo_deg)   # speaker A's DOA is the servo angle
 
             for recording in todo:
                 if self.stop_requested:
@@ -164,16 +258,24 @@ class RecordingSession:
                 self.record(recording)
                 self.download(recording)
 
+    def speakers_of(self, recording: dict) -> tuple[str, dict]:
+        """Return (pair, plan speaker -> physical speaker) for a recording."""
+        block, angle = self.storage.context[recording["id"]]
+        pair = self.block_pairs[block["block_id"]]
+        _, physical = servo_position(angle["speaker_a_doa_deg"], pair)
+
+        return pair, physical
 
     def record(self, recording: dict) -> None:
         """Record one clip."""
         self._current = recording["id"]
         events = sorted(recording["events"], key=lambda event: event["onset_s"])
+        _, physical = self.speakers_of(recording)
 
         # Load every clip before START, so decoding never delays playback.
         for event in events:
             source = Path(self.plan["source_roots"][event["dataset"]]) / event["file"]
-            self.speakers[event["speaker"]].prepare(source)
+            self.speakers[physical[event["speaker"]]].prepare(source)
 
         self.storage.log_event("attempt", recording_id=recording["id"])
         self.recorder.start(recording["filename"])
@@ -183,7 +285,7 @@ class RecordingSession:
             # play() returns at once, so the clips can overlap.
             for event in events:
                 self._sleep_until(start + event["onset_s"] - self.playback_latency_s)
-                self.speakers[event["speaker"]].play()
+                self.speakers[physical[event["speaker"]]].play()
 
             self._sleep_until(start + self.plan["recording_duration_s"] + STOP_PADDING_S)
         except BaseException:
@@ -239,7 +341,8 @@ class RecordingSession:
             trim_wav(path, planned_frames)
             wav = sf.info(str(path))
 
-        self.storage.save_metadata(recording, wav)
+        pair, physical = self.speakers_of(recording)
+        self.storage.save_metadata(recording, wav, pair, physical)
 
 
     def recover(self) -> None:

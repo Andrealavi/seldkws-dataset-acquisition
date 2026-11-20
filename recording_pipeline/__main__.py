@@ -13,20 +13,18 @@ from .onsets import TOLERANCE_S, check_dataset
 from .plan import build_plan, iter_recordings, save_plan
 from .record import RecordingSession
 from .rotation import ServoRotation
-from .speakers import Speaker
+from .speakers import build_speakers
 from .storage import Storage
 
 log = logging.getLogger("recording_pipeline")
 
 
-def build_devices(config):
+def build_devices(config, four_speakers: bool):
     """Return (rotation, recorder, speakers) as configured in hardware."""
     rotation = ServoRotation(config.serial_port)
     recorder = AuralisClient(config.recorder_host, config.recorder_port)
-    speakers = {name: Speaker(device, name, config.playback_rate_hz)
-                for name, device in config.speaker_devices.items()}
 
-    return rotation, recorder, speakers
+    return rotation, recorder, build_speakers(config, four_speakers)
 
 
 def cmd_plan(args) -> int:
@@ -42,7 +40,8 @@ def cmd_plan(args) -> int:
 def cmd_record(args) -> int:
     config = load_config(args.config)   # only its hardware section is used here
     storage = Storage(args.dataset_dir, args.plan)
-    session = RecordingSession(storage, *build_devices(config), config.playback_latency_s)
+    session = RecordingSession(storage, *build_devices(config, args.four_speakers),
+                               config.playback_latency_s)
 
     # First Ctrl-C: stop after the current recording. Second Ctrl-C: abort now.
     def on_sigint(signum, frame):
@@ -89,6 +88,8 @@ def main(argv=None) -> int:
     record.add_argument("--config", type=Path, required=True)
     record.add_argument("--plan", type=Path, required=True)
     record.add_argument("--dataset-dir", type=Path, required=True)
+    record.add_argument("--four-speakers", action="store_true",
+                        help="use speakers C and D for every other block")
     record.set_defaults(handler=cmd_record)
 
     # Check command. This command checks whether the onsets and offsets of the
