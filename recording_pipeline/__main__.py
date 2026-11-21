@@ -23,7 +23,7 @@ def build_devices(config):
     """Return (rotation, recorder, speakers) as configured in hardware."""
     rotation = ServoRotation(config.serial_port)
     recorder = AuralisClient(config.recorder_host, config.recorder_port)
-    speakers = {name: Speaker(device, name, config.playback_rate_hz)
+    speakers = {name: Speaker(device, name, config.playback_rate_hz, config.speaker_device_name)
                 for name, device in config.speaker_devices.items()}
 
     return rotation, recorder, speakers
@@ -44,9 +44,10 @@ def cmd_record(args) -> int:
     storage = Storage(args.dataset_dir, args.plan)
     session = RecordingSession(storage, *build_devices(config), config.playback_latency_s)
 
-    # First Ctrl-C: stop after the current recording. Second Ctrl-C: abort now.
+    # During a take, the first Ctrl-C stops after it and a second aborts. At any
+    # other time (connecting, moving, waiting for Enter) Ctrl-C aborts at once.
     def on_sigint(signum, frame):
-        if session.stop_requested:
+        if session.stop_requested or not session.in_take:
             raise KeyboardInterrupt
 
         log.warning("stop requested; finishing the current recording (Ctrl-C again to abort)")
@@ -75,25 +76,17 @@ def main(argv=None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true", help="show debug messages")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    # Plan command. This command is used to create a recording plan that has
-    # all information about which samples, distances and DOAs are used for any
-    # recording.
     plan = commands.add_parser("plan", help="generate a recording plan")
     plan.add_argument("--config", type=Path, required=True)
     plan.add_argument("--output", type=Path, required=True)
     plan.set_defaults(handler=cmd_plan)
 
-    # Record command. This command starts doing the recordings using the given
-    # recording plan and configuration file.
     record = commands.add_parser("record", help="record (or resume) a plan")
     record.add_argument("--config", type=Path, required=True)
     record.add_argument("--plan", type=Path, required=True)
     record.add_argument("--dataset-dir", type=Path, required=True)
     record.set_defaults(handler=cmd_record)
 
-    # Check command. This command checks whether the onsets and offsets of the
-    # recorded samples match the onset and offset times described in the plan
-    # file.
     check = commands.add_parser("check", help="verify the onsets of a recorded dataset")
     check.add_argument("--dataset-dir", type=Path, required=True)
     check.add_argument("--tolerance-ms", type=float, default=TOLERANCE_S * 1e3)

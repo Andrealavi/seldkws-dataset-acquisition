@@ -66,6 +66,7 @@ class Storage:
             "plan_id": self.plan["plan_id"],
             "block_id": block["block_id"],
             "setup": block["setup"],
+            "keyword_speaker": angle["keyword_speaker"],
             "target_doa_deg": angle["target_doa_deg"],
             "speaker_a_doa_deg": angle["speaker_a_doa_deg"],
             "keyword_class": recording["keyword_class"],
@@ -87,22 +88,34 @@ class Storage:
         with self.log_path.open("a", encoding="utf-8") as log:
             log.write(json.dumps(entry) + "\n")
 
-    def recorded_ids(self) -> set[str]:
-        """IDs of the recordings whose take completed (STOP acknowledged)."""
+    def _log_entries(self):
         if not self.log_path.exists():
-            return set()
+            return
 
-        recorded = set()
         for line in self.log_path.read_text(encoding="utf-8").splitlines():
             try:
-                entry = json.loads(line)
+                yield json.loads(line)
             except json.JSONDecodeError:
-                continue   # a line cut short by a crash marks nothing as complete
+                continue   # a line cut short by a crash marks nothing
 
+    def recorded_ids(self) -> set[str]:
+        """IDs of the recordings whose take completed (STOP acknowledged)."""
+        return {entry["recording_id"] for entry in self._log_entries()
+                if entry.get("event") == "recorded"}
+
+    def rejected_ids(self) -> dict[str, str]:
+        """IDs whose latest take was downloaded but rejected, with the reason.
+
+        That WAV is still on the SD card, so it must not be downloaded again.
+        """
+        rejected = {}
+        for entry in self._log_entries():
             if entry.get("event") == "recorded":
-                recorded.add(entry["recording_id"])
+                rejected.pop(entry["recording_id"], None)
+            elif entry.get("event") == "rejected":
+                rejected[entry["recording_id"]] = entry["reason"]
 
-        return recorded
+        return rejected
 
 
 def _write_json_atomically(path: Path, data: dict) -> None:

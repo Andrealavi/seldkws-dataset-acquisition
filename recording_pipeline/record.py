@@ -14,9 +14,14 @@ from .storage import Storage
 
 log = logging.getLogger(__name__)
 
-# Extra time before STOP. The WAV starts a few ms after START (about 8 ms in
-# the pilot), so stopping on time would leave it short. It is trimmed later.
-STOP_PADDING_S = 0.010
+# Recorder start latency: the WAV starts up to this long after START, so the
+# recorder is stopped this much later to never leave a WAV short. The extra
+# samples are trimmed after the download.
+STOP_PADDING_S = 0.1
+
+# How to clear the SD card after a rejected or unknown file on it.
+WIPE_HINT = ("wipe the card with 'python -m recording_pipeline.auralis wipe' (every finished "
+             "recording is already downloaded)")
 
 
 def configure_rate(recorder, rate_hz: int) -> None:
@@ -31,10 +36,11 @@ def configure_rate(recorder, rate_hz: int) -> None:
 
 
 def trim_wav(path: Path, frames: int) -> None:
-    """Trims the ending part of a WAV file so that it fits the given time
-    window. This is needed because the recording platform has some delay (~8ms)
-    therefore recordings are 10 ms longer. This function makes sure that at the
-    end the recordings are of the correct duration in seconds."""
+    """Cut a WAV down to its first `frames` frames.
+
+    Takes run STOP_PADDING_S longer than planned to cover the recorder's start
+    delay; this removes the extra samples at the end.
+    """
     info = sf.info(str(path))
     data, rate = sf.read(str(path), frames=frames, dtype="float64", always_2d=True)
 
@@ -82,12 +88,15 @@ class RecordingSession:
                 f"create a new plan with timing.start_margin_s >= {playback_latency_s}")
 
         self.stop_requested = False   # set by the Ctrl-C handler: stop after this recording
+        self.in_take = False          # True while a take is recorded and downloaded
         self._current = None          # ID of the recording being handled, for the log
 
     def run(self) -> bool:
         """Record all unfinished recordings. Return True if the whole plan is finished."""
         try:
-            with self.recorder, connected(self.rotation, *self.speakers.values()):
+            # The recorder last: it serves one client, so it stays free until the
+            # rotation and the speakers are ready.
+            with connected(self.rotation, *self.speakers.values()), self.recorder:
                 if self.recorder.status().recording:
                     raise PipelineError("the recorder is already recording; stop it manually "
                                         "and check its SD card before resuming")
@@ -114,9 +123,8 @@ class RecordingSession:
 
             raise
 
-        all_recordings = [recording for _, _, recording in iter_recordings(self.plan)]
-
-        if all(self.storage.is_finished(recording) for recording in all_recordings):
+        if all(self.storage.is_finished(recording)
+               for _, _, recording in iter_recordings(self.plan)):
             self.storage.log_event("session_complete")
             log.info("All recordings are finished.")
 
@@ -128,8 +136,7 @@ class RecordingSession:
         return False
 
     def run_block(self, block: dict) -> None:
-        """Notify that the physical setup has to be changed for the next block
-        and then start recorrding the block."""
+        """Ask for the block's physical setup, then record the block."""
         block_recordings = [r for angle in block["angles"] for r in angle["recordings"]]
 
         if all(self.storage.is_finished(recording) for recording in block_recordings):
@@ -147,6 +154,12 @@ class RecordingSession:
               "Place speaker A at DOA 0 deg and speaker B opposite it (180 deg), "
               "then press Enter... ")
 
+        # The connection sat idle while the setup was changed, and the laptop may
+        # have changed Wi-Fi network meanwhile: start from a fresh one.
+        log.info("reconnecting to the recorder")
+        self.recorder.__exit__(None, None, None)
+        self.recorder.__enter__()
+
         log.info("Recording %s", description)
 
         for angle in block["angles"]:
@@ -161,8 +174,13 @@ class RecordingSession:
                 if self.stop_requested:
                     return
 
-                self.record(recording)
-                self.download(recording)
+                # A first Ctrl-C waits for the take to finish (see __main__).
+                self.in_take = True
+                try:
+                    self.record(recording)
+                    self.download(recording)
+                finally:
+                    self.in_take = False
 
 
     def record(self, recording: dict) -> None:
@@ -222,18 +240,15 @@ class RecordingSession:
         planned_frames = round(self.plan["recording_duration_s"] * rate)
 
         # A WAV in recordings/ counts as downloaded, so a rejected one is deleted.
+        # The log keeps the rejection, so recovery never downloads that file again.
         if wav.samplerate != rate:
-            path.unlink()
-            raise PipelineError(f"{recording['filename']} was recorded at {wav.samplerate} Hz, "
-                                f"the plan requires {rate} Hz; delete it from the SD card "
-                                "and rerun to record it again")
+            self._reject(recording, path, f"recorded at {wav.samplerate} Hz, the plan "
+                                          f"requires {rate} Hz")
 
         if wav.frames < planned_frames:
-            path.unlink()
-            raise PipelineError(f"{recording['filename']} has {wav.frames} frames, fewer than "
-                                f"the planned {planned_frames}: the recorder started later than "
-                                f"STOP_PADDING_S ({STOP_PADDING_S * 1e3:.0f} ms) covers. Increase "
-                                "it, delete the file from the SD card and rerun")
+            self._reject(recording, path, f"{wav.frames} frames, fewer than the planned "
+                                          f"{planned_frames}: the recorder started later than "
+                                          f"STOP_PADDING_S ({STOP_PADDING_S * 1e3:.0f} ms) covers")
 
         if wav.frames > planned_frames:   # the normal case, thanks to STOP_PADDING_S
             trim_wav(path, planned_frames)
@@ -242,10 +257,18 @@ class RecordingSession:
         self.storage.save_metadata(recording, wav)
 
 
+    def _reject(self, recording: dict, path: Path, reason: str) -> None:
+        path.unlink()
+        self.storage.log_event("rejected", recording_id=recording["id"], reason=reason)
+
+        raise PipelineError(f"{recording['filename']} rejected: {reason}; {WIPE_HINT} "
+                            "and rerun to record it again")
+
     def recover(self) -> None:
         """Clean up after an interrupted session."""
         on_card = {remote.name.upper() for remote in self.recorder.list_files()}   # FAT: any case
         completed_takes = self.storage.recorded_ids()
+        rejected = self.storage.rejected_ids()
 
         to_finish = []
         to_download = []
@@ -259,15 +282,18 @@ class RecordingSession:
                 to_finish.append(recording)
 
             elif recording["filename"].upper() in on_card:
-                if recording["id"] in completed_takes:
+                if recording["id"] in rejected:
+                    problems.append(
+                        f"{recording['filename']} on the SD card was already rejected "
+                        f"({rejected[recording['id']]}); {WIPE_HINT} and rerun to record "
+                        "it again")
+                elif recording["id"] in completed_takes:
                     to_download.append(recording)
                 else:
                     problems.append(
                         f"{recording['filename']} is on the SD card but this dataset never "
                         "completed that take (an interrupted take, or a file from another "
-                        "session); delete it from the card, e.g. with "
-                        "'python -m recording_pipeline.auralis wipe' (every finished "
-                        "recording is already downloaded), and rerun")
+                        f"session); {WIPE_HINT} and rerun")
 
         # Save complete takes first, so clearing the card later loses nothing.
         for recording in to_finish:

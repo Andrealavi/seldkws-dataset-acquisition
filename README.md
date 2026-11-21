@@ -90,9 +90,14 @@ python -m recording_pipeline check --dataset-dir dataset
 
 ## Stopping and resuming
 
-Press Ctrl-C once to stop after the current recording, twice to stop at once.
+While a recording is in progress, press Ctrl-C once to stop after it and twice
+to stop at once.
 
 Run the same `record` command to resume. A device error stops the session.
+
+A recording whose WAV is rejected (too short, or the wrong sample rate) stays on
+the SD card. Wipe the card (`python -m recording_pipeline.auralis wipe`) before
+resuming, and it is recorded again.
 
 ## Output
 
@@ -110,6 +115,13 @@ dataset/
 
 Directions are in degrees, counterclockwise around the array. The servo only
 turns 180°, so speaker A covers 0–180° and speaker B is always opposite.
+
+Each block is recorded in two turns over the servo positions (the configured
+DOAs in 0–180°):
+
+1. **Forward** (servo 0° -> 180°): speaker A plays the keyword, at DOA = servo angle
+2. **Reverse** (servo 180° -> 0°): the speakers are inverted and speaker B plays
+   the keyword, at DOA = servo angle + 180°
 
 Make sure that the two speakers sit at the same height in opposite directions,
 otherwise the two sounds cannot be swapped to cover the whole 360° degree range.

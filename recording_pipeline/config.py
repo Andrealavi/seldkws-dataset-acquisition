@@ -1,6 +1,6 @@
 """Load and validate config.json.
 
-Every key is required. Unknown keys are rejected.
+Every key is required, except those in OPTIONAL_KEYS. Unknown keys are rejected.
 """
 
 import json
@@ -41,8 +41,12 @@ SCHEMA = {
 HARDWARE_SCHEMA = {
     "rotation": {"serial_port"},
     "recorder": {"host", "port"},
-    "speakers": {"speaker_a_device", "speaker_b_device", "playback_rate_hz", "latency_s"},
+    "speakers": {"speaker_a_device", "speaker_b_device", "device_name", "playback_rate_hz",
+                 "latency_s"},
 }
+
+# Keys that may be left out.
+OPTIONAL_KEYS = {"device_name"}
 
 
 @dataclass(frozen=True)
@@ -61,7 +65,7 @@ class Config:
     microphone_heights_m: tuple[float, ...]
     speaker_distances_m: tuple[float, ...]
     speaker_heights_m: tuple[float, ...]
-    target_angles_deg: tuple[float, ...]
+    target_angles_deg: tuple[int, ...]
     keyword_classes: tuple[str, ...]
     interference_conditions: tuple[bool, ...]
 
@@ -77,6 +81,7 @@ class Config:
     recorder_host: str
     recorder_port: int
     speaker_devices: dict[str, int | str]   # {"a": ..., "b": ...}: a device index or name
+    speaker_device_name: str | None          # if set, the name both speaker devices must have
     playback_rate_hz: int
     playback_latency_s: float
 
@@ -122,10 +127,17 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
                             f"{SUPPORTED_SAMPLE_RATES}; got {sample_rate_hz!r}")
 
     # One spelling per direction: 360 or -60 would duplicate 0 and 300.
-    target_angles_deg = experiment_list("target_angles_deg", _number)
+    target_angles_deg = experiment_list("target_angles_deg", _integer)
     if not all(0 <= angle < 360 for angle in target_angles_deg):
         raise PipelineError(f"experiment.target_angles_deg must be in [0, 360); "
                             f"got {list(target_angles_deg)}")
+
+    # The reverse turn plays the keyword from speaker B, opposite every servo position.
+    angle_set = set(target_angles_deg)
+    missing = sorted({(angle + 180) % 360 for angle in angle_set} - angle_set)
+    if missing:
+        raise PipelineError(f"experiment.target_angles_deg must contain the opposite of every "
+                            f"angle (the second turn records from speaker B); missing {missing}")
 
     keyword_classes = experiment_list("keyword_classes", _text)
 
@@ -149,6 +161,10 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
     if latency_s >= MAX_PLAYBACK_LATENCY_S:
         raise PipelineError(f"hardware.speakers.latency_s must be below "
                             f"{MAX_PLAYBACK_LATENCY_S} s; got {latency_s}")
+
+    if speakers["speaker_a_device"] == speakers["speaker_b_device"]:
+        raise PipelineError("hardware.speakers: speaker_a_device and speaker_b_device are "
+                            "the same device")
 
     return Config(
         gsc_test_dir=_path(datasets["gsc_test_dir"], "datasets.gsc_test_dir", base_dir),
@@ -178,6 +194,8 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
         # Checked by pyserial, the socket and sounddevice when record connects.
         recorder_port=recorder["port"],
         speaker_devices={"a": speakers["speaker_a_device"], "b": speakers["speaker_b_device"]},
+        speaker_device_name=(_text(speakers["device_name"], "hardware.speakers.device_name")
+                             if "device_name" in speakers else None),
         playback_rate_hz=speakers["playback_rate_hz"],
     )
 
@@ -186,7 +204,7 @@ def _check_keys(data: Any, name: str, keys: set[str]) -> None:
     if not isinstance(data, dict):
         raise PipelineError(f"{name} must be a JSON object")
 
-    missing = sorted(keys - data.keys())
+    missing = sorted(keys - OPTIONAL_KEYS - data.keys())
     if missing:
         raise PipelineError(f"{name} is missing the keys {missing}")
 
@@ -203,6 +221,12 @@ def _number(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise PipelineError(f"{name} must be a finite number; got {value!r}")
     return float(value)
+
+
+def _integer(value: Any, name: str) -> int:
+    if type(value) is not int:
+        raise PipelineError(f"{name} must be an integer; got {value!r}")
+    return value
 
 
 def _non_negative(value: Any, name: str) -> float:

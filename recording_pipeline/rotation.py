@@ -15,6 +15,8 @@ log = logging.getLogger(__name__)
 BAUD_RATE = 115200
 BOOT_TIMEOUT_S = 5.0     # bootloader (1-2 s) plus the initial move to 0
 REPLY_TIMEOUT_S = 10.0   # a full 180 deg move takes about 6.4 s
+PING_TIMEOUT_S = 2.0
+PING_ATTEMPTS = 3
 
 
 class ServoRotation:
@@ -29,35 +31,52 @@ class ServoRotation:
         self._port = None
 
     def connect(self) -> None:
-        """Connects with the Arduino, wait for READY and check the link with PING."""
+        """Connect to the Arduino and check the link with PING.
+
+        Opening the port normally resets the Arduino, which prints READY once
+        booted. It does not always reset (for example when the port was not
+        closed cleanly), and then no banner comes although the board is
+        running, so a missing banner is not an error as long as PING answers.
+        """
+        log.info("connecting to the Arduino on %s", self.serial_port)
+
         try:
             self._port = serial.Serial(self.serial_port, BAUD_RATE)
         except serial.SerialException as exc:
-            raise PipelineError(f"cannot open serial port {self.serial_port}: {exc}") from None
+            raise PipelineError(f"cannot open serial port {self.serial_port}: {exc}; is the "
+                                "Arduino plugged in? List the ports with 'ls /dev/cu.*'") from None
 
-        # After connection the Arduino resets, so we have to wait for it to
-        # boot again.
-        banner = self._read_line(BOOT_TIMEOUT_S, "the boot banner")
+        try:
+            self._read_line(BOOT_TIMEOUT_S, "the boot banner")
+        except PipelineError:
+            log.warning("no READY from the Arduino within %g s; checking whether it is "
+                        "already running", BOOT_TIMEOUT_S)
 
-        if banner != "READY":
-            raise PipelineError(f"expected READY from the Arduino, got {banner!r}")
-        reply = self._command("PING")
+        for _ in range(PING_ATTEMPTS):
+            try:
+                reply = self._command("PING", PING_TIMEOUT_S)
+            except PipelineError:   # no answer, or it booted only now and lost the PING
+                continue
 
-        if reply != "OK PONG":
-            raise PipelineError(f"unexpected PING reply {reply!r}")
+            if reply != "OK PONG":
+                raise PipelineError(f"unexpected PING reply {reply!r}; is the rotation "
+                                    "firmware flashed?")
 
-    def set_angle(self, speaker_a_doa_deg: float) -> None:
-        """Rotates the servo the given angle."""
-        if not 0 <= speaker_a_doa_deg <= 180:
-            raise PipelineError(f"speaker A cannot reach DOA {speaker_a_doa_deg} deg; "
-                                "the servo covers [0,180]")
+            log.info("Arduino ready")
+            return
 
-        servo = round(speaker_a_doa_deg)   # the firmware takes degrees
+        raise PipelineError(f"the Arduino on {self.serial_port} does not answer PING; check "
+                            "that the rotation firmware is flashed, then unplug and replug it")
 
-        if servo != speaker_a_doa_deg:
-            log.warning("servo angle %.3f deg rounded to %d deg", speaker_a_doa_deg, servo)
+    def set_angle(self, speaker_a_doa_deg: int) -> None:
+        """Rotate the servo so that speaker A is at the given DOA (whole degrees)."""
+        if speaker_a_doa_deg != int(speaker_a_doa_deg) or not 0 <= speaker_a_doa_deg <= 180:
+            raise PipelineError(f"speaker A cannot reach DOA {speaker_a_doa_deg} deg; the "
+                                "servo takes whole degrees in [0, 180]")
 
-        log.info("rotating: speaker A to DOA %g deg (servo %d deg)", speaker_a_doa_deg, servo)
+        servo = int(speaker_a_doa_deg)   # older plans store angles as floats, e.g. 60.0
+
+        log.info("rotating: speaker A to DOA %d deg", servo)
         reply = self._command(f"MOVE {servo}")
 
         if reply != f"OK {servo}":
@@ -68,7 +87,7 @@ class ServoRotation:
             self._port.close()
             self._port = None
 
-    def _command(self, line: str) -> str:
+    def _command(self, line: str, timeout_s: float = REPLY_TIMEOUT_S) -> str:
         """Send one command and return its reply."""
         if self._port is None:
             raise PipelineError("the rotation platform is not connected")
@@ -76,7 +95,7 @@ class ServoRotation:
         self._port.reset_input_buffer()   # drop anything stale, so the reply is ours
         self._port.write(line.encode("ascii") + b"\n")
 
-        reply = self._read_line(REPLY_TIMEOUT_S, f"the reply to {line!r}")
+        reply = self._read_line(timeout_s, f"the reply to {line!r}")
 
         if reply == "READY":
             raise PipelineError("the Arduino reset unexpectedly (power or cable problem)")
