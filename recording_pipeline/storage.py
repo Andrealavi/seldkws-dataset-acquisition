@@ -42,8 +42,9 @@ class Storage:
             raise PipelineError(f"{stored_plan} holds a different plan than {plan_path}; "
                                 "a dataset directory belongs to one plan")
 
-        self._context = {recording["id"]: (block, angle)
-                         for block, angle, recording in iter_recordings(self.plan)}
+        # Recording ID -> (block, angle) it belongs to.
+        self.context = {recording["id"]: (block, angle)
+                        for block, angle, recording in iter_recordings(self.plan)}
 
     def wav_path(self, recording: dict) -> Path:
         return self.recordings_dir / recording["filename"]
@@ -54,9 +55,13 @@ class Storage:
     def is_finished(self, recording: dict) -> bool:
         return self.metadata_path(recording).is_file()
 
-    def save_metadata(self, recording: dict, wav) -> None:
-        """Write the metadata of a checked recording (``wav`` is its soundfile info)."""
-        block, angle = self._context[recording["id"]]
+    def save_metadata(self, recording: dict, wav, speaker_pair: str,
+                      physical_speakers: dict) -> None:
+        """Write the metadata of a checked recording (wav is its soundfile info).
+
+        physical_speakers maps the plan's speakers ("a", "b") to the ones that played.
+        """
+        block, angle = self.context[recording["id"]]
         created_at = (datetime.now(timezone.utc)
                       .isoformat(timespec="milliseconds"))
 
@@ -69,6 +74,8 @@ class Storage:
             "keyword_speaker": angle["keyword_speaker"],
             "target_doa_deg": angle["target_doa_deg"],
             "speaker_a_doa_deg": angle["speaker_a_doa_deg"],
+            "speaker_pair": speaker_pair,
+            "physical_speakers": physical_speakers,
             "keyword_class": recording["keyword_class"],
             "interference_enabled": recording["interference_enabled"],
             "sample_rate_hz": self.plan["sample_rate_hz"],

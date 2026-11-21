@@ -1,4 +1,4 @@
-"""Play clips on the two speakers through sounddevice.
+"""Play clips on the speakers through sounddevice.
 
 Each speaker keeps one stream open for the whole session and plays silence
 between clips, so Bluetooth speakers never go to sleep. Clips are resampled
@@ -38,6 +38,20 @@ def load_resampled(path: Path, rate_hz: int) -> np.ndarray:
         data = resample_poly(data, ratio.numerator, ratio.denominator).astype(np.float32)
 
     return data
+
+
+def build_speakers(config, four_speakers: bool) -> dict:
+    """Return speakers A and B, plus C and D with four_speakers."""
+    # C and D are optional in the configuration; A and B are always there.
+    if four_speakers and not {"c", "d"} <= config.speaker_devices.keys():
+        raise PipelineError("--four-speakers needs hardware.speakers.speaker_c_device "
+                            "and speaker_d_device in the configuration")
+
+    names = ("a", "b", "c", "d") if four_speakers else ("a", "b")
+
+    return {name: Speaker(config.speaker_devices[name], name, config.playback_rate_hz,
+                          config.speaker_device_name)
+            for name in names}
 
 
 class Speaker:

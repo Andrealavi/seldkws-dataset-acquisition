@@ -41,12 +41,12 @@ SCHEMA = {
 HARDWARE_SCHEMA = {
     "rotation": {"serial_port"},
     "recorder": {"host", "port"},
-    "speakers": {"speaker_a_device", "speaker_b_device", "device_name", "playback_rate_hz",
-                 "latency_s"},
+    "speakers": {"speaker_a_device", "speaker_b_device", "speaker_c_device", "speaker_d_device",
+                 "device_name", "playback_rate_hz", "latency_s"},
 }
 
-# Keys that may be left out.
-OPTIONAL_KEYS = {"device_name"}
+# Keys that may be left out. Speakers C and D are needed only with --four-speakers.
+OPTIONAL_KEYS = {"speaker_c_device", "speaker_d_device", "device_name"}
 
 
 @dataclass(frozen=True)
@@ -80,8 +80,9 @@ class Config:
     serial_port: str
     recorder_host: str
     recorder_port: int
-    speaker_devices: dict[str, int | str]   # {"a": ..., "b": ...}: a device index or name
-    speaker_device_name: str | None          # if set, the name both speaker devices must have
+    speaker_devices: dict[str, int | str]   # {"a": ..., "b": ...}, plus "c" and "d" if set:
+                                            # a device index or name
+    speaker_device_name: str | None          # if set, the name every speaker device must have
     playback_rate_hz: int
     playback_latency_s: float
 
@@ -157,6 +158,13 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
     if type(random_seed) is not int:
         raise PipelineError(f"selection.random_seed must be an integer; got {random_seed!r}")
 
+    # Speakers C and D are added only if the config sets them.
+    speaker_devices = {"a": speakers["speaker_a_device"], "b": speakers["speaker_b_device"]}
+
+    for name in ("c", "d"):
+        if f"speaker_{name}_device" in speakers:
+            speaker_devices[name] = speakers[f"speaker_{name}_device"]
+
     latency_s = _non_negative(speakers["latency_s"], "hardware.speakers.latency_s")
     if latency_s >= MAX_PLAYBACK_LATENCY_S:
         raise PipelineError(f"hardware.speakers.latency_s must be below "
@@ -193,7 +201,7 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
 
         # Checked by pyserial, the socket and sounddevice when record connects.
         recorder_port=recorder["port"],
-        speaker_devices={"a": speakers["speaker_a_device"], "b": speakers["speaker_b_device"]},
+        speaker_devices=speaker_devices,
         speaker_device_name=(_text(speakers["device_name"], "hardware.speakers.device_name")
                              if "device_name" in speakers else None),
         playback_rate_hz=speakers["playback_rate_hz"],
