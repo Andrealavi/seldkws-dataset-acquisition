@@ -9,6 +9,6 @@ dist/
 .DS_Store
 
 # Recorded datasets and plans are data, not code.
-/dataset/
-/datasets/
+/configs/
+/dataset*/
 /recordings/

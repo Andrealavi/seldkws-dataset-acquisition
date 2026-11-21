@@ -2,17 +2,24 @@
 
 The plan is just a JSON file that fixes the recordings beforehand.
 
-The generated JSON file is created using with the following structure:
+The generated JSON file has the following structure:
 
     blocks          one per physical setup (room, heights, distance)
-    angles          one per keyword direction; the array rotates once per angle
+    angles          one per servo position and turn; the array rotates once per angle
     recordings      one per keyword class, with and without interference
     events          the clips played, with their labels and speaker
 
 DOAs are in degrees, counterclockwise.
 
 The two speakers stand opposite each other.
-The servo turns only 180 deg, so speaker A covers DOAs 0-180 and speaker B is opposite.
+The servo turns only 180 deg, so each block is recorded in two turns over the
+servo positions (the configured DOAs in [0, 180]):
+
+    turn 1  forward, servo 0 -> 180: speaker A plays the keyword at DOA = servo
+    turn 2  reverse, servo 180 -> 0: speaker B plays the keyword at DOA = servo + 180
+
+DOAs 0 and 180 are reached in both turns, once from each speaker, so they are
+recorded twice on purpose.
 
 Keyword clips are never reused. Interference clips are unique within a block
 and reused evenly across blocks. Both clips of a recording start together.
@@ -27,18 +34,27 @@ from .config import SILENCE, TARGET_KEYWORDS, UNKNOWN, Config
 from .datasets import find_dcase_clips, find_gsc_clips
 from .errors import PipelineError
 
-PLAN_VERSION = 3
+PLAN_VERSION = 4
 
 # Times are rounded to the microsecond: far below one sample at 32 kHz.
 TIME_DECIMALS = 6
 
 
-def speaker_a_position(target_doa_deg: float) -> tuple[float, str]:
-    """Return (speaker A's DOA, speaker playing the keyword) for a keyword DOA."""
-    if target_doa_deg <= 180:
-        return target_doa_deg, "a"
+def angle_schedule(target_angles_deg) -> list[dict]:
+    """Return the angles of one block in execution order: a forward turn with
+    speaker A playing the keyword, then a reverse turn with speaker B.
 
-    return target_doa_deg - 180, "b"
+    The DOA set must be symmetric (checked by the config), so every DOA of the
+    reverse turn is one of the configured angles.
+    """
+    servo_angles = sorted(doa for doa in target_angles_deg if doa <= 180)
+
+    forward = [{"keyword_speaker": "a", "target_doa_deg": servo, "speaker_a_doa_deg": servo}
+               for servo in servo_angles]
+    reverse = [{"keyword_speaker": "b", "target_doa_deg": (servo + 180) % 360,
+                "speaker_a_doa_deg": servo} for servo in reversed(servo_angles)]
+
+    return forward + reverse
 
 
 def build_plan(config: Config) -> dict:
@@ -48,10 +64,11 @@ def build_plan(config: Config) -> dict:
     setups = list(itertools.product(config.rooms, config.microphone_heights_m,
                                     config.speaker_distances_m, config.speaker_heights_m))
 
-    keyword_clips = _draw_keyword_clips(config, len(setups), rng)
+    schedule = angle_schedule(config.target_angles_deg)
+    keyword_clips = _draw_keyword_clips(config, len(setups) * len(schedule), rng)
 
     dcase_clips = find_dcase_clips(config.dcase_test_dir)
-    interference_count = (len(config.target_angles_deg) * len(config.keyword_classes)
+    interference_count = (len(schedule) * len(config.keyword_classes)
                           * config.interference_conditions.count(True))
     if len(dcase_clips) < interference_count:
         raise PipelineError(f"each block has {interference_count} interference recordings "
@@ -76,7 +93,7 @@ def build_plan(config: Config) -> dict:
         interference_clips = [next(dcase_deck) for _ in range(interference_count)]
         rng.shuffle(interference_clips)   # decouple deck order from angle/keyword order
 
-        angles = _block_angles(config, setup, recording_ids, keyword_clips,
+        angles = _block_angles(config, schedule, setup, recording_ids, keyword_clips,
                                iter(interference_clips), rng)
         blocks.append({"block_id": block_id, "setup": setup, "angles": angles})
 
@@ -92,7 +109,7 @@ def build_plan(config: Config) -> dict:
     }
 
 
-def _draw_keyword_clips(config: Config, block_count: int, rng: random.Random) -> dict:
+def _draw_keyword_clips(config: Config, angle_count: int, rng: random.Random) -> dict:
     """Draw all keyword clips of the plan, so that none repeats.
 
     Return one iterator of clips per keyword class.
@@ -102,8 +119,8 @@ def _draw_keyword_clips(config: Config, block_count: int, rng: random.Random) ->
     gsc = find_gsc_clips(config.gsc_test_dir, targets,
                          include_unknown=UNKNOWN in config.keyword_classes)
 
-    # Each keyword class is recorded once per block, angle and interference condition.
-    needed = block_count * len(config.target_angles_deg) * len(config.interference_conditions)
+    # Each keyword class is recorded once per angle (of every block) and interference condition.
+    needed = angle_count * len(config.interference_conditions)
 
     clips = {}
     for keyword in config.keyword_classes:
@@ -121,12 +138,13 @@ def _draw_keyword_clips(config: Config, block_count: int, rng: random.Random) ->
     return clips
 
 
-def _block_angles(config: Config, setup: dict, recording_ids, keyword_clips: dict,
-                  interference_clips, rng: random.Random) -> list[dict]:
+def _block_angles(config: Config, schedule: list[dict], setup: dict, recording_ids,
+                  keyword_clips: dict, interference_clips, rng: random.Random) -> list[dict]:
     """Return the angles of one block, each with its recordings."""
     angles = []
-    for doa in config.target_angles_deg:
-        speaker_a_doa, keyword_speaker = speaker_a_position(doa)
+    for step in schedule:
+        doa = step["target_doa_deg"]
+        keyword_speaker = step["keyword_speaker"]
 
         recordings = []
         for keyword, with_interference in itertools.product(config.keyword_classes,
@@ -144,11 +162,7 @@ def _block_angles(config: Config, setup: dict, recording_ids, keyword_clips: dic
                                   doa, keyword_speaker, setup, config, rng),
             })
 
-        angles.append({
-            "target_doa_deg": doa,
-            "speaker_a_doa_deg": speaker_a_doa,
-            "recordings": recordings,
-        })
+        angles.append({**step, "recordings": recordings})
 
     return angles
 

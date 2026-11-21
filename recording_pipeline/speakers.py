@@ -49,7 +49,8 @@ def build_speakers(config, four_speakers: bool) -> dict:
 
     names = ("a", "b", "c", "d") if four_speakers else ("a", "b")
 
-    return {name: Speaker(config.speaker_devices[name], name, config.playback_rate_hz)
+    return {name: Speaker(config.speaker_devices[name], name, config.playback_rate_hz,
+                          config.speaker_device_name)
             for name in names}
 
 
@@ -60,10 +61,12 @@ class Speaker:
     sounddevice.
     """
 
-    def __init__(self, device: int | str, name: str, rate_hz: int) -> None:
+    def __init__(self, device: int | str, name: str, rate_hz: int,
+                 expected_name: str | None = None) -> None:
         self.device = device
         self.name = name
         self.rate_hz = rate_hz
+        self.expected_name = expected_name   # checked in connect, if given
         self._stream = None
 
         # Shared with the callback thread.
@@ -74,6 +77,23 @@ class Speaker:
         self._underflows = 0    # times the device ran out of samples while playing
 
     def connect(self) -> None:
+        # Device numbers change when a Bluetooth speaker disconnects or
+        # reconnects, so check what the number points to before playing on it.
+        try:
+            info = sd.query_devices(self.device, "output")
+        except (ValueError, sd.PortAudioError) as exc:
+            raise PipelineError(f"speaker {self.name}: no output device {self.device!r} "
+                                f"({exc}); is the speaker connected? List the devices with "
+                                "'python -m sounddevice'") from None
+
+        if self.expected_name is not None and info["name"] != self.expected_name:
+            raise PipelineError(f"speaker {self.name}: device {self.device!r} is "
+                                f"{info['name']!r}, not {self.expected_name!r}. Device numbers "
+                                "change when a Bluetooth speaker reconnects: list them with "
+                                "'python -m sounddevice' and update the config")
+
+        log.info("opening speaker %s: device %r (%s)", self.name, self.device, info["name"])
+
         try:
             stream = sd.OutputStream(device=self.device, channels=1, dtype="float32",
                                      samplerate=self.rate_hz, latency="low",
