@@ -15,7 +15,7 @@ from typing import BinaryIO
 
 DEFAULT_HOST = "192.168.4.1"
 DEFAULT_PORT = 3333
-SUPPORTED_SAMPLE_RATES = (8000, 16000, 32000)
+SUPPORTED_SAMPLE_RATES = (8000, 16000, 24000, 32000, 64000, 128000)
 
 
 class AuralisError(RuntimeError):
@@ -248,10 +248,10 @@ def main() -> int:
     subparsers.add_parser("list", help="show recordings stored on the SD card")
     rate_parser = subparsers.add_parser(
         "rate",
-        help="show or persistently change the experimental audio sample rate",
+        help="show or persistently change the audio sample rate",
     )
     rate_parser.add_argument("hz", nargs="?", type=int,
-                             help="sample rate in Hz (8000, 16000, or 32000)")
+                             help="sample rate in Hz (8000, 16000, 24000, 32000, 64000, or 128000)")
     wipe_parser = subparsers.add_parser("wipe", help="delete every file in RECORD")
     wipe_parser.add_argument("--yes", action="store_true",
                              help="skip the interactive confirmation")
@@ -264,7 +264,7 @@ def main() -> int:
         "--rate",
         type=int,
         help=(
-            "persistently select an experimental 8000, 16000, or 32000 Hz "
+            "persistently select an 8000, 16000, 24000, 32000, 64000, or 128000 Hz "
             "rate before recording"
         ),
     )

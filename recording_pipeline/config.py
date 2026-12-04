@@ -42,11 +42,11 @@ HARDWARE_SCHEMA = {
     "rotation": {"serial_port"},
     "recorder": {"host", "port"},
     "speakers": {"speaker_a_device", "speaker_b_device", "speaker_c_device", "speaker_d_device",
-                 "device_name", "playback_rate_hz", "latency_s"},
+                 "device_name", "playback_rate_hz", "latency_s", "volume"},
 }
 
 # Keys that may be left out. Speakers C and D are needed only with --four-speakers.
-OPTIONAL_KEYS = {"speaker_c_device", "speaker_d_device", "device_name"}
+OPTIONAL_KEYS = {"speaker_c_device", "speaker_d_device", "device_name", "volume"}
 
 
 @dataclass(frozen=True)
@@ -85,6 +85,7 @@ class Config:
     speaker_device_name: str | None          # if set, the name every speaker device must have
     playback_rate_hz: int
     playback_latency_s: float
+    speaker_volume: float | None             # if set, the macOS volume (0-1) of every speaker
 
 
 def load_config(path: Path) -> Config:
@@ -170,6 +171,12 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
         raise PipelineError(f"hardware.speakers.latency_s must be below "
                             f"{MAX_PLAYBACK_LATENCY_S} s; got {latency_s}")
 
+    volume = None
+    if "volume" in speakers:
+        volume = _number(speakers["volume"], "hardware.speakers.volume")
+        if not 0 < volume <= 1:
+            raise PipelineError(f"hardware.speakers.volume must be in (0, 1]; got {volume}")
+
     if speakers["speaker_a_device"] == speakers["speaker_b_device"]:
         raise PipelineError("hardware.speakers: speaker_a_device and speaker_b_device are "
                             "the same device")
@@ -205,6 +212,7 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
         speaker_device_name=(_text(speakers["device_name"], "hardware.speakers.device_name")
                              if "device_name" in speakers else None),
         playback_rate_hz=speakers["playback_rate_hz"],
+        speaker_volume=volume,
     )
 
 

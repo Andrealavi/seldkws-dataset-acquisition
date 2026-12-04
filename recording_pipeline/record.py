@@ -33,6 +33,10 @@ log = logging.getLogger(__name__)
 # samples are trimmed after the download.
 STOP_PADDING_S = 0.1
 
+# When takes are downloaded: after each one, all at the end of their block, or
+# never (they stay on the SD card: copy them by hand or rerun with another mode).
+DOWNLOAD_MODES = ("take", "block", "none")
+
 # How to clear the SD card after a rejected or unknown file on it.
 WIPE_HINT = ("wipe the card with 'python -m recording_pipeline.auralis wipe' (every finished "
              "recording is already downloaded)")
@@ -81,17 +85,16 @@ def configure_rate(recorder, rate_hz: int) -> None:
 
 
 def trim_wav(path: Path, frames: int) -> None:
-    """Cut a WAV down to its first `frames` frames.
+    """Cut a 16-bit PCM WAV down to its first frames frames.
 
     Takes run STOP_PADDING_S longer than planned to cover the recorder's start
     delay; this removes the extra samples at the end.
     """
-    info = sf.info(str(path))
-    data, rate = sf.read(str(path), frames=frames, dtype="float64", always_2d=True)
+    data, rate = sf.read(str(path), frames=frames, dtype="int16", always_2d=True)
 
     # Write a temporary file, then rename it.
     temporary = path.with_name(path.name + ".trim.part")
-    sf.write(str(temporary), data, rate, subtype=info.subtype, format=info.format)
+    sf.write(str(temporary), data, rate, subtype="PCM_16", format="WAV")
     os.replace(temporary, path)
 
 
@@ -114,8 +117,9 @@ def connected(*devices):
 
 class RecordingSession:
     def __init__(self, storage: Storage, rotation, recorder, speakers: dict,
-                 playback_latency_s: float) -> None:
+                 playback_latency_s: float, download_mode: str = "take") -> None:
         self.storage = storage
+        self.download_mode = download_mode
         self.plan = storage.plan
         self.rotation = rotation
         self.recorder = recorder
@@ -136,6 +140,8 @@ class RecordingSession:
         self.stop_requested = False   # set by the Ctrl-C handler: stop after this recording
         self.in_take = False          # True while a take is recorded and downloaded
         self._current = None          # ID of the recording being handled, for the log
+        self._pending = []            # recorded, not yet downloaded (download mode "block")
+        self._recorded = set()        # IDs with a complete, unrejected take (set in run)
 
         # The pair that plays each block.
         self.groups = self.block_groups()
@@ -157,9 +163,16 @@ class RecordingSession:
 
                 self.recover()
 
+                # Read once: the log is long, and record() keeps this up to date.
+                self._recorded = (self.storage.recorded_ids()
+                                  - set(self.storage.rejected_ids()))
+
                 self.storage.log_event("session_start", plan_id=self.plan["plan_id"],
                                        playback_latency_s=self.playback_latency_s,
-                                       four_speakers=self.four_speakers)
+                                       four_speakers=self.four_speakers,
+                                       speaker_volumes={name: speaker.volume for name, speaker
+                                                        in self.speakers.items()},
+                                       download_mode=self.download_mode)
 
                 for group in self.groups:
                     if self.stop_requested:
@@ -176,10 +189,23 @@ class RecordingSession:
 
             raise
 
-        if all(self.storage.is_finished(recording)
-               for _, _, recording in iter_recordings(self.plan)):
+        unfinished = [recording for _, _, recording in iter_recordings(self.plan)
+                      if not self.storage.is_finished(recording)]
+
+        if not unfinished:
             self.storage.log_event("session_complete")
             log.info("All recordings are finished.")
+
+            return True
+
+        # Only download mode "none" leaves complete takes unfinished on the SD card.
+        if (self.download_mode == "none"
+                and all(recording["id"] in self._recorded for recording in unfinished)):
+            self.storage.log_event("session_recorded", on_sd_card=len(unfinished))
+            log.info("All recordings are taken; %d are only on the SD card. Copy them into "
+                     "%s and rerun, or rerun with '--download take' to download them; either "
+                     "way the rerun checks, trims and labels them.",
+                     len(unfinished), self.storage.recordings_dir)
 
             return True
 
@@ -212,7 +238,7 @@ class RecordingSession:
         return groups
 
     def block_finished(self, block: dict) -> bool:
-        return all(self.storage.is_finished(recording)
+        return all(self._done(recording)
                    for angle in block["angles"] for recording in angle["recordings"])
 
     def run_group(self, group: list[dict]) -> None:
@@ -256,8 +282,16 @@ class RecordingSession:
         log.info("Recording %s with speakers %s", block["block_id"], pair.upper())
         self.storage.log_event("block_start", block_id=block["block_id"], speaker_pair=pair)
 
+        # Also after a stop request. After an error the takes stay on the SD card
+        # and the next run's recovery downloads them (unless download mode "none").
+        self._record_block(block, pair)
+
+        if self.download_mode == "block":
+            self._download_pending()
+
+    def _record_block(self, block: dict, pair: str) -> None:
         for angle in block["angles"]:
-            todo = [r for r in angle["recordings"] if not self.storage.is_finished(r)]
+            todo = [r for r in angle["recordings"] if not self._done(r)]
 
             if not todo:
                 continue
@@ -273,7 +307,10 @@ class RecordingSession:
                 self.in_take = True
                 try:
                     self.record(recording)
-                    self.download(recording)
+                    if self.download_mode == "take":
+                        self.download(recording)
+                    elif self.download_mode == "block":
+                        self._pending.append(recording)
                 finally:
                     self.in_take = False
 
@@ -284,6 +321,38 @@ class RecordingSession:
         _, physical = servo_position(angle["speaker_a_doa_deg"], pair)
 
         return pair, physical
+
+    def _done(self, recording: dict) -> bool:
+        """Whether a recording needs no new take.
+
+        True once it is finished, or, in download mode "none", once its take is
+        complete and waits on the SD card.
+        """
+        if self.storage.is_finished(recording):
+            return True
+
+        return self.download_mode == "none" and recording["id"] in self._recorded
+
+    def _download_pending(self) -> None:
+        """Download the takes recorded since the last call (download mode "block")."""
+        pending, self._pending = self._pending, []
+
+        log.info("downloading %d recordings of the block", len(pending))
+
+        # in_take: a first Ctrl-C stops after the current download, a second
+        # aborts. Either way the rest stays on the SD card for recovery.
+        self.in_take = True
+        try:
+            for index, recording in enumerate(pending, 1):
+                if index > 1 and self.stop_requested:
+                    log.info("%d recordings left on the SD card; the next run downloads them",
+                             len(pending) - index + 1)
+                    return
+
+                log.info("downloading %s (%d/%d)", recording["id"], index, len(pending))
+                self.download(recording)
+        finally:
+            self.in_take = False
 
     def record(self, recording: dict) -> None:
         """Record one clip."""
@@ -297,10 +366,11 @@ class RecordingSession:
             self.speakers[physical[event["speaker"]]].prepare(source)
 
         self.storage.log_event("attempt", recording_id=recording["id"])
-        self.recorder.start(recording["filename"])
-        start = time.monotonic()
 
         try:
+            self.recorder.start(recording["filename"])
+            start = time.monotonic()
+
             # play() returns at once, so the clips can overlap.
             for event in events:
                 self._sleep_until(start + event["onset_s"] - self.playback_latency_s)
@@ -308,21 +378,37 @@ class RecordingSession:
 
             self._sleep_until(start + self.plan["recording_duration_s"] + STOP_PADDING_S)
         except BaseException:
-            # Stop the broken take once; a failed STOP is never repeated.
-            # Recovery will refuse its file on the SD card.
-            try:
-                self.recorder.stop()
-            except Exception as exc:
-                log.warning("could not stop the recorder: %s", exc)
+            self._stop_after_failure()
             raise
 
         self.recorder.stop()
 
         # This log line marks the take as complete; recovery relies on it.
         self.storage.log_event("recorded", recording_id=recording["id"])
+        self._recorded.add(recording["id"])
 
         for speaker in self.speakers.values():
             speaker.stop()
+
+    def _stop_after_failure(self) -> None:
+        """Make sure a broken take does not leave the recorder recording.
+
+        The old connection may still hold a late reply (e.g. to a timed-out
+        START), which a STOP on it would read as its own, so use a fresh one.
+        STOP is sent at most once; recovery will refuse the take's file.
+        """
+        try:
+            self.recorder.__exit__(None, None, None)
+            self.recorder.__enter__()
+
+            if self.recorder.status().recording:
+                self.recorder.stop()
+
+            if self.recorder.status().recording:
+                log.error("the recorder is still recording; stop it manually")
+        except Exception as exc:
+            log.warning("could not stop the recorder (%s); check that it is not "
+                        "still recording", exc)
 
     @staticmethod
     def _sleep_until(deadline: float) -> None:
@@ -348,6 +434,9 @@ class RecordingSession:
             self._reject(recording, path, f"recorded at {wav.samplerate} Hz, the plan "
                                           f"requires {rate} Hz")
 
+        if wav.subtype != "PCM_16":
+            self._reject(recording, path, f"subtype {wav.subtype}, the pipeline expects PCM_16")
+
         if wav.frames < planned_frames:
             self._reject(recording, path, f"{wav.frames} frames, fewer than the planned "
                                           f"{planned_frames}: the recorder started later than "
@@ -359,7 +448,6 @@ class RecordingSession:
 
         pair, physical = self.speakers_of(recording)
         self.storage.save_metadata(recording, wav, pair, physical)
-
 
     def _reject(self, recording: dict, path: Path, reason: str) -> None:
         path.unlink()
@@ -398,6 +486,14 @@ class RecordingSession:
                         f"{recording['filename']} is on the SD card but this dataset never "
                         "completed that take (an interrupted take, or a file from another "
                         f"session); {WIPE_HINT} and rerun")
+
+        # Download mode "none" leaves complete takes on the card. If a problem
+        # needs the card wiped, though, they are downloaded first, so the wipe
+        # loses nothing.
+        if self.download_mode == "none" and to_download and not problems:
+            log.info("recovery: %d complete takes stay on the SD card (download mode none)",
+                     len(to_download))
+            to_download = []
 
         # Save complete takes first, so clearing the card later loses nothing.
         for recording in to_finish:

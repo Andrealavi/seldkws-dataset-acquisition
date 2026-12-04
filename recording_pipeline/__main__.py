@@ -11,18 +11,24 @@ from .config import load_config
 from .errors import PipelineError
 from .onsets import TOLERANCE_S, check_dataset
 from .plan import build_plan, iter_recordings, save_plan
-from .record import RecordingSession
+from .record import DOWNLOAD_MODES, RecordingSession
 from .rotation import ServoRotation
 from .speakers import build_speakers
 from .storage import Storage
 
 log = logging.getLogger("recording_pipeline")
 
+# How long to wait for each recorder reply. At 128 kHz, START plus STOP take
+# about 12 s per take (vs 0.2 s at 16 kHz), so the client's default 10 s
+# timeout was regularly exceeded.
+RECORDER_TIMEOUT_S = 30.0
+
 
 def build_devices(config, four_speakers: bool):
     """Return (rotation, recorder, speakers) as configured in hardware."""
     rotation = ServoRotation(config.serial_port)
-    recorder = AuralisClient(config.recorder_host, config.recorder_port)
+    recorder = AuralisClient(config.recorder_host, config.recorder_port,
+                             timeout=RECORDER_TIMEOUT_S)
 
     return rotation, recorder, build_speakers(config, four_speakers)
 
@@ -41,7 +47,7 @@ def cmd_record(args) -> int:
     config = load_config(args.config)   # only its hardware section is used here
     storage = Storage(args.dataset_dir, args.plan)
     session = RecordingSession(storage, *build_devices(config, args.four_speakers),
-                               config.playback_latency_s)
+                               config.playback_latency_s, args.download)
 
     # During a take, the first Ctrl-C stops after it and a second aborts. At any
     # other time (connecting, moving, waiting for Enter) Ctrl-C aborts at once.
@@ -86,6 +92,10 @@ def main(argv=None) -> int:
     record.add_argument("--dataset-dir", type=Path, required=True)
     record.add_argument("--four-speakers", action="store_true",
                         help="use speakers C and D for every other block")
+    record.add_argument("--download", choices=DOWNLOAD_MODES, default="take",
+                        help="download each take right after it (default), all the "
+                             "takes of a block after its last one, or none (they stay on "
+                             "the SD card)")
     record.set_defaults(handler=cmd_record)
 
     check = commands.add_parser("check", help="verify the onsets of a recorded dataset")

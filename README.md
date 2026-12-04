@@ -12,10 +12,10 @@ interference sound is recorded from several directions.
 
 There are three commands:
 
-1. **plan** writes a recording plan. It fixes every setup, angle, sample and
+1. `plan` writes a recording plan. It fixes every setup, angle, sample and
    label in advance, using a random seed
-2. **record** runs the plan on the hardware
-3. **check** verifies that each clip starts in the recording where its label says.
+2. `record` runs the plan on the hardware
+3. `check` verifies that each clip starts in the recording where its label says.
 
 The codebase has been primarily tested on MacOS using a Macbook Air M4 laptop.
 
@@ -33,22 +33,27 @@ On Linux, also install PortAudio (`apt install libportaudio2`).
 
 ## Configuration
 
-All settings are in `config.json`.
+All settings are in `config.json`. A new configuration file that defines the
+following sections should be created for every dataset that is recorded.
 
 | Section | Contents |
 | --- | --- |
-| datasets | paths to the GSC and DCASE *test* splits (`<label>/<clip>.wav`), relative to the config file |
-| recording | sample rate (8000, 16000 or 32000 Hz) and length of one recording |
-| experiment | rooms, heights, distances, keyword directions, keyword classes, interference on/off |
-| timing | time at the start and end of each recording where no clip may play |
-| selection | the random seed |
-| hardware | Arduino serial port, recorder address, speaker devices, playback rate and latency |
+| `datasets` | paths to the GSC and DCASE *test* splits (`<label>/<clip>.wav`), relative to the config file |
+| `recording` | sample rate (8000, 16000, 24000, 32000, 64000, 128000 Hz) and length of one recording |
+| `experiment` | rooms, heights, distances, keyword directions, keyword classes, interference on/off |
+| `timing` | time at the start and end of each recording where no clip may play |
+| `selection` | the random seed |
+| `hardware` | Arduino serial port, recorder address, speaker devices, playback rate, latency and volume |
 
 `hardware.speakers.speaker_c_device` and `speaker_d_device` are optional: they
 are needed only with `--four-speakers`.
 
 The `unknown` class uses every GSC word that is not a target word.
 The `silence` class plays no keyword, only the interference if enabled.
+
+Volume control is optional and currently implemented for macOS only. It is
+useful to make sure that all the speakers have the required volume level before
+recording.
 
 ## Recording a dataset
 
@@ -83,6 +88,17 @@ To start the recording use the following command:
 python -m recording_pipeline record --config config.json --plan dataset/recording_plan.json --dataset-dir dataset
 ```
 
+By default each recording is downloaded from the recorder right after it is
+taken. At high sample rates (e.g. 128000 Hz) the files are larger and the
+download of each file can add a considerable overhead. To reduce this, there are
+two options:
+- `--download block` to download entire blocks after it has been recorded
+- `--download none` to avoid downloading records completely 
+
+```bash
+python -m recording_pipeline record --config config.json --plan dataset/recording_plan.json --dataset-dir dataset --download block
+```
+
 ### Four speakers
 
 To use two additional speakers (positioned with a direction offset of 90 degrees
@@ -103,6 +119,10 @@ The dataset recordings onsets can also be checked using the following command:
 ```bash
 python -m recording_pipeline check --dataset-dir dataset
 ```
+
+The check is made by computing the correlation between the recording and the
+original audio. The script checks consider the sound as found if the correlation
+is higher than a given threshold.
 
 ## Stopping and resuming
 

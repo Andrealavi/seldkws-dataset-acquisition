@@ -3,6 +3,9 @@
 Each speaker keeps one stream open for the whole session and plays silence
 between clips, so Bluetooth speakers never go to sleep. Clips are resampled
 to the stream's rate in prepare, so play can start them at once.
+
+If a volume is given, connect sets the device's macOS volume to it, and
+prepare sets it again if it has changed since (a volume key, a reconnection).
 """
 
 import logging
@@ -16,6 +19,7 @@ import soundfile as sf
 from scipy.signal import resample_poly
 
 from .errors import PipelineError
+from .volume import VOLUME_TOLERANCE, DeviceVolume
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +54,8 @@ def build_speakers(config, four_speakers: bool) -> dict:
     names = ("a", "b", "c", "d") if four_speakers else ("a", "b")
 
     return {name: Speaker(config.speaker_devices[name], name, config.playback_rate_hz,
-                          config.speaker_device_name)
+                          config.speaker_device_name,
+                          config.speaker_volume)
             for name in names}
 
 
@@ -62,12 +67,14 @@ class Speaker:
     """
 
     def __init__(self, device: int | str, name: str, rate_hz: int,
-                 expected_name: str | None = None) -> None:
+                 expected_name: str | None = None, volume: float | None = None) -> None:
         self.device = device
         self.name = name
         self.rate_hz = rate_hz
         self.expected_name = expected_name   # checked in connect, if given
+        self.volume = volume                 # set in connect, if given
         self._stream = None
+        self._volume_control = None
 
         # Shared with the callback thread.
         self._lock = threading.Lock()
@@ -105,8 +112,32 @@ class Speaker:
 
         self._stream = stream
 
+        # Set after opening the stream: macOS may restore a Bluetooth speaker's
+        # last volume when it starts playing.
+        if self.volume is None:
+            log.warning("speaker %s: no volume configured; playing at the current system "
+                        "volume", self.name)
+        else:
+            self._volume_control = DeviceVolume(self.device)
+            previous = self._volume_control.get()
+            self._volume_control.set(self.volume)
+            log.info("speaker %s: volume set to %.0f%% (was %.0f%%)", self.name,
+                     self.volume * 100, previous * 100)
+
+    def check_volume(self) -> None:
+        """Set the volume again if it has changed since connect."""
+        if self._volume_control is None:
+            return
+
+        current = self._volume_control.get()
+        if abs(current - self.volume) > VOLUME_TOLERANCE:
+            log.warning("speaker %s: volume changed to %.0f%%; setting it back to %.0f%%",
+                        self.name, current * 100, self.volume * 100)
+            self._volume_control.set(self.volume)
+
     def prepare(self, path: Path) -> None:
         """Load the clip that the next play() will start."""
+        self.check_volume()
         clip = load_resampled(path, self.rate_hz)
 
         with self._lock:
