@@ -3,6 +3,7 @@
 import json
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -35,7 +36,7 @@ def gcc_phat(
 	# Remove the channel's DC offset before computing the cross-power spectrum.
 	recorded = rfft(channel - channel.mean(), fft_size)
 
-    # Reference FFT is given to avoid redundant computations.
+	# Reference FFT is given to avoid redundant computations.
 	cross = recorded * reference_conjugate
 
 	# Extract magnitude from spectrum.
@@ -136,7 +137,7 @@ def find_onset(
 	last = min(last_start, planned + window)
 
 	if first <= last:
-		onset, strength = _search_onset(audio, rate, source, first, last)
+		onset, strength = search_onset(audio, rate, source, first, last)
 		if onset is not None:
 			return onset, strength
 
@@ -190,7 +191,7 @@ def load_source(path: Path, rate: int) -> np.ndarray:
 
 
 def check_recording(
-	metadata: dict,
+	metadata: dict[str, Any],
 	audio: np.ndarray,
 	rate: int,
 	tolerance_s: float = TOLERANCE_S,
@@ -279,4 +280,3 @@ def check_dataset(
 		print(f"{checked - failed}/{checked} recordings passed")
 
 	return failed == 0
-
