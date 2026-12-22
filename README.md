@@ -120,9 +120,24 @@ The dataset recordings onsets can also be checked using the following command:
 python -m recording_pipeline check --dataset-dir dataset
 ```
 
-The check is made by computing the correlation between the recording and the
-original audio. The script checks consider the sound as found if the correlation
-is higher than a given threshold.
+The checker uses GCC-PHAT-beta (beta = 0.75) algorithm to check whether the
+metadata offset is correct or not (within a given tolerance value).
+
+The checker first tries a stricter detection (strong match). If that fails,
+it retries with a lower detection threshold (weak match).
+Both check require consensus from the majority of the microphones.
+
+Initially the checker looks for the event onset in the 1s window around the
+given onset. If that fails, it looks in the whole sample. 
+
+There are three possible failures:
+- `FAIL [TIMING ERROR]` means a strong match fell outside the tolerance.
+- `FAIL [UNCERTAIN TIMING ERROR]` means a weak match fell outside the tolerance.
+- `FAIL [UNDETECTED]` means neither search found a match. Another sound may
+  have masked the clip, or the recording may have captured only part of it.
+
+By default the tolerance value is 40 ms, but it can be tuned using
+`--tolerance-ms`.
 
 ## Stopping and resuming
 
