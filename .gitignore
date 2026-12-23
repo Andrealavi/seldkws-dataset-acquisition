@@ -7,6 +7,7 @@ __pycache__/
 build/
 dist/
 .DS_Store
+.editorconfig
 
 # Recorded datasets and plans are data, not code.
 /configs/

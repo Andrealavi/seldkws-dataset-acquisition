@@ -13,6 +13,7 @@ order that differs.
 import ctypes
 import ctypes.util
 import sys
+from collections.abc import Callable
 
 import sounddevice as sd
 
@@ -22,218 +23,303 @@ from .errors import PipelineError
 VOLUME_TOLERANCE = 0.01
 
 
-def _fourcc(code: str) -> int:
-    return int.from_bytes(code.encode("ascii"), "big")
+def fourcc(code: str) -> int:
+	return int.from_bytes(code.encode("ascii"), "big")
 
 
 SYSTEM_OBJECT = 1
 ELEMENT_MAIN = 0
-SCOPE_GLOBAL = _fourcc("glob")
-SCOPE_OUTPUT = _fourcc("outp")
-PROPERTY_DEVICES = _fourcc("dev#")
-PROPERTY_NAME = _fourcc("lnam")
-PROPERTY_VIRTUAL_MAIN_VOLUME = _fourcc("vmvc")   # the macOS volume slider
-PROPERTY_VOLUME = _fourcc("volm")
-PROPERTY_MUTE = _fourcc("mute")
+SCOPE_GLOBAL = fourcc("glob")
+SCOPE_OUTPUT = fourcc("outp")
+PROPERTY_DEVICES = fourcc("dev#")
+PROPERTY_NAME = fourcc("lnam")
+PROPERTY_VIRTUAL_MAIN_VOLUME = fourcc("vmvc")  # the macOS volume slider
+PROPERTY_VOLUME = fourcc("volm")
+PROPERTY_MUTE = fourcc("mute")
 CF_STRING_ENCODING_UTF8 = 0x08000100
 
 
 class _Address(ctypes.Structure):
-    _fields_ = [("selector", ctypes.c_uint32),
-                ("scope", ctypes.c_uint32),
-                ("element", ctypes.c_uint32)]
+	_fields_ = [
+		("selector", ctypes.c_uint32),
+		("scope", ctypes.c_uint32),
+		("element", ctypes.c_uint32),
+	]
 
 
-_libraries = None
+_libraries: tuple[ctypes.CDLL, ctypes.CDLL, ctypes.CDLL] | None = None
 
 
-def _load():
-    """Return (CoreAudio, AudioToolbox, CoreFoundation), loaded once."""
-    global _libraries
+def load() -> tuple[ctypes.CDLL, ctypes.CDLL, ctypes.CDLL]:
+	"""Return (CoreAudio, AudioToolbox, CoreFoundation), loaded once."""
+	global _libraries
 
-    if _libraries is None:
-        if sys.platform != "darwin":
-            raise PipelineError("hardware.speakers.volume can only be set on macOS; "
-                                "leave it out and set the volume by hand")
+	if _libraries is None:
+		if sys.platform != "darwin":
+			raise PipelineError(
+				"hardware.speakers.volume can only be set on macOS; "
+				"leave it out and set the volume by hand"
+			)
 
-        core_audio = ctypes.CDLL(ctypes.util.find_library("CoreAudio"))
-        toolbox = ctypes.CDLL(ctypes.util.find_library("AudioToolbox"))
-        foundation = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+		core_audio = ctypes.CDLL(ctypes.util.find_library("CoreAudio"))
+		toolbox = ctypes.CDLL(ctypes.util.find_library("AudioToolbox"))
+		foundation = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
 
-        address = ctypes.POINTER(_Address)
-        size = ctypes.POINTER(ctypes.c_uint32)
+		address = ctypes.POINTER(_Address)
+		size = ctypes.POINTER(ctypes.c_uint32)
 
-        # The AudioObject and AudioHardwareService functions share their signatures.
-        for library, prefix in ((core_audio, "AudioObject"), (toolbox, "AudioHardwareService")):
-            getattr(library, f"{prefix}HasProperty").restype = ctypes.c_ubyte
-            getattr(library, f"{prefix}HasProperty").argtypes = [ctypes.c_uint32, address]
-            getattr(library, f"{prefix}IsPropertySettable").restype = ctypes.c_int32
-            getattr(library, f"{prefix}IsPropertySettable").argtypes = [
-                ctypes.c_uint32, address, ctypes.POINTER(ctypes.c_ubyte)]
-            getattr(library, f"{prefix}GetPropertyData").restype = ctypes.c_int32
-            getattr(library, f"{prefix}GetPropertyData").argtypes = [
-                ctypes.c_uint32, address, ctypes.c_uint32, ctypes.c_void_p, size, ctypes.c_void_p]
-            getattr(library, f"{prefix}SetPropertyData").restype = ctypes.c_int32
-            getattr(library, f"{prefix}SetPropertyData").argtypes = [
-                ctypes.c_uint32, address, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
-                ctypes.c_void_p]
+		# The AudioObject and AudioHardwareService functions share their signatures.
+		for library, prefix in (
+			(core_audio, "AudioObject"),
+			(toolbox, "AudioHardwareService"),
+		):
+			getattr(library, f"{prefix}HasProperty").restype = ctypes.c_ubyte
+			getattr(library, f"{prefix}HasProperty").argtypes = [
+				ctypes.c_uint32,
+				address,
+			]
+			getattr(library, f"{prefix}IsPropertySettable").restype = ctypes.c_int32
+			getattr(library, f"{prefix}IsPropertySettable").argtypes = [
+				ctypes.c_uint32,
+				address,
+				ctypes.POINTER(ctypes.c_ubyte),
+			]
+			getattr(library, f"{prefix}GetPropertyData").restype = ctypes.c_int32
+			getattr(library, f"{prefix}GetPropertyData").argtypes = [
+				ctypes.c_uint32,
+				address,
+				ctypes.c_uint32,
+				ctypes.c_void_p,
+				size,
+				ctypes.c_void_p,
+			]
+			getattr(library, f"{prefix}SetPropertyData").restype = ctypes.c_int32
+			getattr(library, f"{prefix}SetPropertyData").argtypes = [
+				ctypes.c_uint32,
+				address,
+				ctypes.c_uint32,
+				ctypes.c_void_p,
+				ctypes.c_uint32,
+				ctypes.c_void_p,
+			]
 
-        core_audio.AudioObjectGetPropertyDataSize.restype = ctypes.c_int32
-        core_audio.AudioObjectGetPropertyDataSize.argtypes = [
-            ctypes.c_uint32, address, ctypes.c_uint32, ctypes.c_void_p, size]
+		core_audio.AudioObjectGetPropertyDataSize.restype = ctypes.c_int32
+		core_audio.AudioObjectGetPropertyDataSize.argtypes = [
+			ctypes.c_uint32,
+			address,
+			ctypes.c_uint32,
+			ctypes.c_void_p,
+			size,
+		]
 
-        foundation.CFStringGetCString.restype = ctypes.c_ubyte
-        foundation.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
-                                                  ctypes.c_long, ctypes.c_uint32]
-        foundation.CFRelease.argtypes = [ctypes.c_void_p]
+		foundation.CFStringGetCString.restype = ctypes.c_ubyte
+		foundation.CFStringGetCString.argtypes = [
+			ctypes.c_void_p,
+			ctypes.c_char_p,
+			ctypes.c_long,
+			ctypes.c_uint32,
+		]
+		foundation.CFRelease.argtypes = [ctypes.c_void_p]
 
-        _libraries = core_audio, toolbox, foundation
+		_libraries = core_audio, toolbox, foundation
 
-    return _libraries
+	return _libraries
 
 
 # -- Core Audio properties ---------------------------------------------------
 
+
 class _Property:
-    """One property of a Core Audio object, read and written as a C value."""
+	"""One property of a Core Audio object, read and written as a C value."""
 
-    def __init__(self, object_id: int, selector: int, scope: int, element: int,
-                 ctype, service: bool = False) -> None:
-        core_audio, toolbox, _ = _load()
-        self.object_id = object_id
-        self.address = _Address(selector, scope, element)
-        self.ctype = ctype
-        self.prefix = "AudioHardwareService" if service else "AudioObject"
-        self.library = toolbox if service else core_audio
+	def __init__(
+		self,
+		object_id: int,
+		selector: int,
+		scope: int,
+		element: int,
+		ctype: Callable[..., ctypes.c_float | ctypes.c_uint32 | ctypes.c_void_p],
+		service: bool = False,
+	) -> None:
+		core_audio, toolbox, _ = load()
+		self.object_id = object_id
+		self.address = _Address(selector, scope, element)
+		self.ctype = ctype
+		self.prefix = "AudioHardwareService" if service else "AudioObject"
+		self.library = toolbox if service else core_audio
 
-    def _call(self, name, *args):
-        return getattr(self.library, f"{self.prefix}{name}")(self.object_id,
-                                                             ctypes.byref(self.address), *args)
+	def call(self, name: str, *args: object) -> int:
+		return getattr(self.library, f"{self.prefix}{name}")(
+			self.object_id, ctypes.byref(self.address), *args
+		)
 
-    def settable(self) -> bool:
-        if not self._call("HasProperty"):
-            return False
-        flag = ctypes.c_ubyte(0)
-        return self._call("IsPropertySettable", ctypes.byref(flag)) == 0 and bool(flag.value)
+	def settable(self) -> bool:
+		if not self.call("HasProperty"):
+			return False
+		flag = ctypes.c_ubyte(0)
+		return self.call("IsPropertySettable", ctypes.byref(flag)) == 0 and bool(
+			flag.value
+		)
 
-    def get(self):
-        value = self.ctype()
-        size = ctypes.c_uint32(ctypes.sizeof(value))
-        status = self._call("GetPropertyData", 0, None, ctypes.byref(size), ctypes.byref(value))
-        if status != 0:
-            raise OSError(f"Core Audio error {status}")
-        return value.value
+	def get(self) -> float | int:
+		value = self.ctype()
+		size = ctypes.c_uint32(ctypes.sizeof(value))
+		status = self.call(
+			"GetPropertyData", 0, None, ctypes.byref(size), ctypes.byref(value)
+		)
+		if status != 0:
+			raise OSError(f"Core Audio error {status}")
+		return value.value
 
-    def set(self, value) -> None:
-        data = self.ctype(value)
-        status = self._call("SetPropertyData", 0, None, ctypes.sizeof(data), ctypes.byref(data))
-        if status != 0:
-            raise OSError(f"Core Audio error {status}")
-
-
-def _core_audio_devices() -> list[tuple[int, str]]:
-    """Return (device ID, name) of every Core Audio device, in Core Audio's order."""
-    core_audio, _, foundation = _load()
-    address = _Address(PROPERTY_DEVICES, SCOPE_GLOBAL, ELEMENT_MAIN)
-    size = ctypes.c_uint32(0)
-
-    if core_audio.AudioObjectGetPropertyDataSize(SYSTEM_OBJECT, ctypes.byref(address), 0, None,
-                                                 ctypes.byref(size)) != 0:
-        raise PipelineError("cannot list the Core Audio devices")
-
-    ids = (ctypes.c_uint32 * (size.value // 4))()
-    if core_audio.AudioObjectGetPropertyData(SYSTEM_OBJECT, ctypes.byref(address), 0, None,
-                                             ctypes.byref(size), ids) != 0:
-        raise PipelineError("cannot list the Core Audio devices")
-
-    devices = []
-    for device_id in ids:
-        name = _Property(device_id, PROPERTY_NAME, SCOPE_GLOBAL, ELEMENT_MAIN, ctypes.c_void_p)
-        try:
-            string = name.get()
-        except OSError:
-            devices.append((device_id, ""))
-            continue
-
-        buffer = ctypes.create_string_buffer(1024)
-        foundation.CFStringGetCString(string, buffer, len(buffer), CF_STRING_ENCODING_UTF8)
-        foundation.CFRelease(string)
-        devices.append((device_id, buffer.value.decode("utf-8")))
-
-    return devices
+	def set(self, value: float | int) -> None:
+		data = self.ctype(value)
+		status = self.call(
+			"SetPropertyData", 0, None, ctypes.sizeof(data), ctypes.byref(data)
+		)
+		if status != 0:
+			raise OSError(f"Core Audio error {status}")
 
 
-def _core_audio_id(device: int | str) -> int:
-    """Return the Core Audio ID of a sounddevice output device."""
-    info = sd.query_devices(device, "output")
-    hostapi = sd.query_hostapis(info["hostapi"])
+def core_audio_devices() -> list[tuple[int, str]]:
+	"""Return (device ID, name) of every Core Audio device, in Core Audio's order."""
+	core_audio, _, foundation = load()
+	address = _Address(PROPERTY_DEVICES, SCOPE_GLOBAL, ELEMENT_MAIN)
+	size = ctypes.c_uint32(0)
 
-    if hostapi["name"] != "Core Audio":
-        raise PipelineError(f"device {device!r} is not a Core Audio device")
+	if (
+		core_audio.AudioObjectGetPropertyDataSize(
+			SYSTEM_OBJECT, ctypes.byref(address), 0, None, ctypes.byref(size)
+		)
+		!= 0
+	):
+		raise PipelineError("cannot list the Core Audio devices")
 
-    portaudio_names = [sd.query_devices(index)["name"] for index in hostapi["devices"]]
-    position = hostapi["devices"].index(info["index"])
-    devices = _core_audio_devices()
+	ids = (ctypes.c_uint32 * (size.value // 4))()
+	if (
+		core_audio.AudioObjectGetPropertyData(
+			SYSTEM_OBJECT, ctypes.byref(address), 0, None, ctypes.byref(size), ids
+		)
+		!= 0
+	):
+		raise PipelineError("cannot list the Core Audio devices")
 
-    # PortAudio skips the devices it cannot open, so the positions match only if
-    # both lists hold the same devices.
-    if [name for _, name in devices] == portaudio_names:
-        return devices[position][0]
+	devices = []
+	for device_id in ids:
+		name = _Property(
+			device_id, PROPERTY_NAME, SCOPE_GLOBAL, ELEMENT_MAIN, ctypes.c_void_p
+		)
+		try:
+			string = name.get()
+		except OSError:
+			devices.append((device_id, ""))
+			continue
 
-    # Otherwise only a unique name tells the device apart.
-    matches = [device_id for device_id, name in devices if name == info["name"]]
-    if len(matches) != 1:
-        raise PipelineError(f"cannot find device {device!r} ({info['name']!r}) in Core Audio "
-                            "to set its volume")
-    return matches[0]
+		buffer = ctypes.create_string_buffer(1024)
+		foundation.CFStringGetCString(
+			string, buffer, len(buffer), CF_STRING_ENCODING_UTF8
+		)
+		foundation.CFRelease(string)
+		devices.append((device_id, buffer.value.decode("utf-8")))
+
+	return devices
+
+
+def core_audio_id(device: int | str) -> int:
+	"""Return the Core Audio ID of a sounddevice output device."""
+	info = sd.query_devices(device, "output")
+	hostapi = sd.query_hostapis(info["hostapi"])
+
+	if hostapi["name"] != "Core Audio":
+		raise PipelineError(f"device {device!r} is not a Core Audio device")
+
+	portaudio_names = [sd.query_devices(index)["name"] for index in hostapi["devices"]]
+	position = hostapi["devices"].index(info["index"])
+	devices = core_audio_devices()
+
+	# PortAudio skips the devices it cannot open, so the positions match only if
+	# both lists hold the same devices.
+	if [name for _, name in devices] == portaudio_names:
+		return devices[position][0]
+
+	# Otherwise only a unique name tells the device apart.
+	matches = [device_id for device_id, name in devices if name == info["name"]]
+	if len(matches) != 1:
+		raise PipelineError(
+			f"cannot find device {device!r} ({info['name']!r}) in Core Audio "
+			"to set its volume"
+		)
+	return matches[0]
 
 
 # -- volume ------------------------------------------------------------------
 
+
 class DeviceVolume:
-    """The volume of one output device."""
+	"""The volume of one output device."""
 
-    def __init__(self, device: int | str) -> None:
-        device_id = _core_audio_id(device)
-        channels = sd.query_devices(device, "output")["max_output_channels"]
-        self.device = device
+	def __init__(self, device: int | str) -> None:
+		device_id = core_audio_id(device)
+		channels = sd.query_devices(device, "output")["max_output_channels"]
+		self.device = device
 
-        # The slider macOS shows; older systems serve it only through AudioHardwareService.
-        main = [_Property(device_id, PROPERTY_VIRTUAL_MAIN_VOLUME, SCOPE_OUTPUT, ELEMENT_MAIN,
-                          ctypes.c_float, service) for service in (False, True)]
-        self._controls = next(([control] for control in main if control.settable()), None)
+		# The slider macOS shows; older systems serve it only through AudioHardwareService.
+		main = [
+			_Property(
+				device_id,
+				PROPERTY_VIRTUAL_MAIN_VOLUME,
+				SCOPE_OUTPUT,
+				ELEMENT_MAIN,
+				ctypes.c_float,
+				service,
+			)
+			for service in (False, True)
+		]
+		self._controls = next(
+			([control] for control in main if control.settable()), None
+		)
 
-        # Otherwise the device's own volume: one main control, or one per channel.
-        if self._controls is None:
-            channel_volume = [_Property(device_id, PROPERTY_VOLUME, SCOPE_OUTPUT, element,
-                                        ctypes.c_float)
-                              for element in range(channels + 1)]   # 0 is the main element
-            settable = [control for control in channel_volume if control.settable()]
-            self._controls = settable[:1] if channel_volume[0] in settable else settable
+		# Otherwise the device's own volume: one main control, or one per channel.
+		if self._controls is None:
+			channel_volume = [
+				_Property(
+					device_id, PROPERTY_VOLUME, SCOPE_OUTPUT, element, ctypes.c_float
+				)
+				for element in range(channels + 1)
+			]  # 0 is the main element
+			settable = [control for control in channel_volume if control.settable()]
+			self._controls = settable[:1] if channel_volume[0] in settable else settable
 
-        if not self._controls:
-            raise PipelineError(f"device {device!r} has no volume macOS can set; set it on the "
-                                "speaker itself and leave hardware.speakers.volume out")
+		if not self._controls:
+			raise PipelineError(
+				f"device {device!r} has no volume macOS can set; set it on the "
+				"speaker itself and leave hardware.speakers.volume out"
+			)
 
-        mute = _Property(device_id, PROPERTY_MUTE, SCOPE_OUTPUT, ELEMENT_MAIN, ctypes.c_uint32)
-        self._mute = mute if mute.settable() else None
+		mute = _Property(
+			device_id, PROPERTY_MUTE, SCOPE_OUTPUT, ELEMENT_MAIN, ctypes.c_uint32
+		)
+		self._mute = mute if mute.settable() else None
 
-    def get(self) -> float:
-        """The volume, from 0 to 1; 0 while muted."""
-        if self._mute is not None and self._mute.get():
-            return 0.0
-        return min(control.get() for control in self._controls)
+	def get(self) -> float:
+		"""The volume, from 0 to 1; 0 while muted."""
+		if self._mute is not None and self._mute.get():
+			return 0.0
+		return min(control.get() for control in self._controls)
 
-    def set(self, volume: float) -> None:
-        try:
-            if self._mute is not None:
-                self._mute.set(0)
-            for control in self._controls:
-                control.set(volume)
-        except OSError as exc:
-            raise PipelineError(f"cannot set the volume of device {self.device!r}: {exc}") from None
+	def set(self, volume: float) -> None:
+		try:
+			if self._mute is not None:
+				self._mute.set(0)
+			for control in self._controls:
+				control.set(volume)
+		except OSError as exc:
+			raise PipelineError(
+				f"cannot set the volume of device {self.device!r}: {exc}"
+			) from None
 
-        actual = self.get()
-        if abs(actual - volume) > VOLUME_TOLERANCE:
-            raise PipelineError(f"device {self.device!r}: volume set to {volume:.2f} but it reads "
-                                f"{actual:.2f}")
+		actual = self.get()
+		if abs(actual - volume) > VOLUME_TOLERANCE:
+			raise PipelineError(
+				f"device {self.device!r}: volume set to {volume:.2f} but it reads "
+				f"{actual:.2f}"
+			)
