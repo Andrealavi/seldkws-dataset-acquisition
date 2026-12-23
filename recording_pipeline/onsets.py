@@ -12,7 +12,7 @@ from scipy.signal import resample_poly
 
 SEARCH_WINDOW_S = 1.0
 TOLERANCE_S = 0.040
-ANALYSIS_RATE = 64_000  # 62.5 microseconds per sample is enough for the timing check.
+ANALYSIS_RATE = 64_000
 BETA = 0.75
 PEAK_RADIUS_S = 0.003  # Ignore the peak's immediate neighbours when measuring noise.
 MIC_TOLERANCE_S = 0.003  # Allow small arrival-time differences across the array.
